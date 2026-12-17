@@ -1,2 +1,3 @@
 variant: iot
+# Public prediction scale only. The IOT training objective is defined in the model.
 normalize_target: false

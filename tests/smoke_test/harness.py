@@ -300,6 +300,7 @@ def build_gediot_variant_batch(
     else:
         raise ValueError("Unsupported GEDIOT variant '{}'.".format(variant))
     adapter = GEDIOTDataAdapter(
+        variant=variant,
         input_dim=1,
         target_mode="ged",
         normalize_target=True,

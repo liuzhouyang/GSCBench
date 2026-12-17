@@ -12,6 +12,20 @@ from gscbench.models.gediot.src import GEDGW
 from gscbench.models.gediot.src import GEDIOT
 
 
+def fixed_mapping_loss(mapping, target):
+    """GEDIOT reference loss, applied directly to the Sinkhorn transport."""
+    positives = int(target.sum().item())
+    negatives = target.numel() - positives
+    if positives < negatives:
+        # Retain all positives and a fraction (1 + positives / negatives) / 2
+        # of negatives. Match the reference mask on CPU and support CUDA.
+        threshold = 1.0 - (positives / negatives + 0.5 * (1.0 - positives / negatives))
+        keep = torch.rand_like(target) + target > threshold
+        if positives or keep.any():
+            mapping, target = mapping[keep], target[keep]
+    return F.binary_cross_entropy_with_logits(mapping, target)
+
+
 class GEDGWModule(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -28,6 +42,8 @@ class GEDIOTModel(Model):
             self.config["target_mode"],
             self.config["normalize_target"],
         )
+        if self.variant == "iot" and self.config["matching_loss"] not in {"fixed_mapping", "none"}:
+            raise ValueError("GEDIOT requires fixed_mapping or none for matching_loss.")
         self.args = SimpleNamespace(**self.config)
         if self.variant == "gw":
             self.module = self.build_gw_module()
@@ -45,6 +61,7 @@ class GEDIOTModel(Model):
             "features_1": graph_1.x.float(),
             "features_2": graph_2.x.float(),
             "avg_v": batch.avg_v[index : index + 1],
+            "hb": batch.hb[index : index + 1],
             "n1": int(batch.num_nodes_1[index].item()),
             "n2": int(batch.num_nodes_2[index].item()),
         }
@@ -136,6 +153,7 @@ class GEDIOTModel(Model):
                 "adjacency_1": to_dense_adj(graph_1.edge_index, graph_1.batch, max_num_nodes=n1),
                 "adjacency_2": to_dense_adj(graph_2.edge_index, graph_2.batch, max_num_nodes=n2),
                 "avg_v": batch.avg_v.index_select(0, index_tensor),
+                "hb": batch.hb.index_select(0, index_tensor),
             }
             group_scores, group_ged, group_mapping = self.module.forward_batch(group_data)
             scores.index_copy_(0, index_tensor, group_scores)
@@ -187,6 +205,36 @@ class GEDIOTModel(Model):
 
     def get_raw_predictions(self, batch: Any, outputs: Any) -> Any:
         return outputs["predicted_ged"].view(-1)
+
+    def training_step(self, batch: Any, *, compute_loss) -> dict[str, Any]:
+        if self.variant != "iot":
+            return super().training_step(batch, compute_loss=compute_loss)
+
+        # Keep the score supervision independent of the public prediction scale.
+        # Interleave dropout and negative sampling in the reference pair order.
+        train_targets = batch.raw_targets / batch.hb
+        scores, distances, match_losses = [], [], []
+        match_weight = float(self.config["matching_loss_weight"])
+        match_name = self.config["matching_loss"]
+        pairs = zip(batch.graph_1.to_data_list(), batch.graph_2.to_data_list())
+        for i, (g1, g2) in enumerate(pairs):
+            score, distance, mapping = self.module(self.pack_pair(batch, i, g1, g2))
+            scores.append(score.view(-1))
+            distances.append(distance.view(-1))
+            if match_weight > 0 and match_name != "none" and batch.has_gt_mappings[i]:
+                target = batch.matching_targets[i, :g1.num_nodes, :g2.num_nodes]
+                match_losses.append(fixed_mapping_loss(mapping, target))
+
+        outputs = {"score": torch.cat(scores), "predicted_ged": torch.cat(distances)}
+        value = compute_loss(outputs["score"], train_targets, loss_name=self.config["value_loss"])
+        loss = float(self.config["value_loss_weight"]) * value
+        if match_losses:
+            loss = loss + match_weight * torch.stack(match_losses).mean()
+        return {
+            "loss": loss,
+            "predictions": self.get_predictions(batch, outputs),
+            "targets": batch.targets,
+        }
 
     def get_extra_training_losses(
         self,

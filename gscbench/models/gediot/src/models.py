@@ -100,6 +100,11 @@ class GEDIOT(torch.nn.Module):
         score = self.scoring_layer(scores).view(-1)
         return score
 
+    def _decode_ged(self, score, data):
+        if self.args.variant == "iot":
+            return score * data["hb"].view(-1)
+        return -torch.log(score.clamp_min(1.0e-12)) * data["avg_v"].view(-1)
+
     def forward(self, data):
         edge_index_1 = data["edge_index_1"]
         edge_index_2 = data["edge_index_2"]
@@ -113,7 +118,7 @@ class GEDIOT(torch.nn.Module):
         soft_matrix = map_matrix * cost_matrix
         bias_value = self.unmatching_part(abstract_features_1, abstract_features_2)
         score = torch.sigmoid(soft_matrix.sum().view(1) + bias_value)
-        pre_ged = -torch.log(score.clamp_min(1.0e-12)) * data["avg_v"].view(-1)
+        pre_ged = self._decode_ged(score, data)
         return score, pre_ged, map_matrix
 
     def _batched_gin_mlp(self, layer, features, mask):
@@ -204,7 +209,7 @@ class GEDIOT(torch.nn.Module):
         hidden = torch.relu(self.fully_connected_third(hidden))
         bias_value = self.scoring_layer(hidden).view(-1)
         score = torch.sigmoid(map_matrix.mul(cost_matrix).sum(dim=(1, 2)) + bias_value)
-        pre_ged = -torch.log(score.clamp_min(1.0e-12)) * data["avg_v"].view(-1)
+        pre_ged = self._decode_ged(score, data)
         return score, pre_ged, map_matrix
 
 
