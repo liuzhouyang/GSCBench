@@ -6,7 +6,7 @@ from torch_geometric.data import Batch
 from torch_geometric.utils import add_remaining_self_loops
 
 from gscbench.core.adapter import ModelDataAdapter
-from gscbench.core.dataset import GraphPair
+from gscbench.core.dataset import GraphPair, swap_mapping_orientation
 
 
 class GEDIOTBatch:
@@ -16,19 +16,17 @@ class GEDIOTBatch:
         graph_2: Any,
         targets: torch.Tensor,
         raw_targets: torch.Tensor,
-        avg_v: torch.Tensor,
         num_nodes_1: torch.Tensor,
         num_nodes_2: torch.Tensor,
         matching_targets: torch.Tensor,
         has_gt_mappings: torch.Tensor,
-        hb: torch.Tensor,
+        upper_bounds: torch.Tensor,
     ) -> None:
         self.graph_1 = graph_1
         self.graph_2 = graph_2
         self.targets = targets
         self.raw_targets = raw_targets
-        self.avg_v = avg_v
-        self.hb = hb
+        self.upper_bounds = upper_bounds
         self.num_nodes_1 = num_nodes_1
         self.num_nodes_2 = num_nodes_2
         self.matching_targets = matching_targets
@@ -49,13 +47,13 @@ class GEDIOTDataAdapter(ModelDataAdapter[GEDIOTBatch]):
         self.uses_gin = variant.lower() in {"iot", "hot"}
 
     def _model_graph(self, graph):
-        if not self.uses_gin:
-            return graph
-        # The dataset is shared across pairs. Only this GIN input gets self-loops.
+        # The dataset is shared across pairs. Only the GIN inputs need self-loops.
         result = copy(graph)
-        result.edge_index, _ = add_remaining_self_loops(
-            graph.edge_index, num_nodes=graph.num_nodes
-        )
+        self.ensure_node_features(result)
+        if self.uses_gin:
+            result.edge_index, _ = add_remaining_self_loops(
+                graph.edge_index, num_nodes=graph.num_nodes
+            )
         return result
 
     def collate(self, samples: Sequence[GraphPair]) -> GEDIOTBatch:
@@ -63,80 +61,43 @@ class GEDIOTDataAdapter(ModelDataAdapter[GEDIOTBatch]):
         graph_2_list = []
         targets = []
         raw_targets = []
-        avg_v = []
-        bounds = []
-        num_nodes_1 = []
-        num_nodes_2 = []
+        upper_bounds = []
 
-        pair_records = []
-        for sample in samples:
-            graph_1 = sample.graph_1
-            graph_2 = sample.graph_2
-            self.ensure_node_features(graph_1)
-            self.ensure_node_features(graph_2)
-
-            source_size = int(sample.metadata.get("num_nodes_1", sample.graph_1.num_nodes))
-            target_size = int(sample.metadata.get("num_nodes_2", sample.graph_2.num_nodes))
-            gt_mappings = sample.metadata.get("gt_mappings", [])
-            if source_size > target_size:
-                inverted_mappings = []
-                for mapping in gt_mappings:
-                    inverted = [-1] * target_size
-                    for source_index, target_index in enumerate(mapping):
-                        if 0 <= source_index < source_size and 0 <= target_index < target_size:
-                            inverted[int(target_index)] = int(source_index)
-                    inverted_mappings.append(inverted)
-                pair_records.append(
-                    {
-                        "sample": sample,
-                        "graph_1": graph_2,
-                        "graph_2": graph_1,
-                        "num_nodes_1": target_size,
-                        "num_nodes_2": source_size,
-                        "gt_mappings": inverted_mappings,
-                    }
-                )
-                continue
-
-            pair_records.append(
-                {
-                    "sample": sample,
-                    "graph_1": graph_1,
-                    "graph_2": graph_2,
-                    "num_nodes_1": source_size,
-                    "num_nodes_2": target_size,
-                    "gt_mappings": gt_mappings,
-                }
-            )
-
-        max_num_nodes_1 = max((record["num_nodes_1"] for record in pair_records), default=0)
-        max_num_nodes_2 = max((record["num_nodes_2"] for record in pair_records), default=0)
-        matching_targets = torch.zeros((len(samples), max_num_nodes_1, max_num_nodes_2), dtype=torch.float32)
+        # Both solvers expect the smaller graph first.
+        sizes = [sample.get_num_nodes() for sample in samples]
+        num_nodes_1 = [min(size) for size in sizes]
+        num_nodes_2 = [max(size) for size in sizes]
+        matching_targets = torch.zeros(
+            (len(samples), max(num_nodes_1, default=0), max(num_nodes_2, default=0)),
+            dtype=torch.float32,
+        )
         has_gt_mappings = torch.zeros(len(samples), dtype=torch.bool)
 
-        for batch_index, record in enumerate(pair_records):
-            sample = record["sample"]
-            graph_1 = record["graph_1"]
-            graph_2 = record["graph_2"]
-            # Count original undirected edges, before adding GIN self-loops.
+        for batch_index, sample in enumerate(samples):
+            graph_1, graph_2 = sample.graph_1, sample.graph_2
+            source_size, target_size = sizes[batch_index]
+            mappings = sample.metadata.get("gt_mappings", [])
+            if source_size > target_size:
+                graph_1, graph_2 = graph_2, graph_1
+                mappings = [
+                    swap_mapping_orientation(
+                        mapping, num_nodes_1=source_size, num_nodes_2=target_size
+                    )
+                    for mapping in mappings
+                ]
+
             bound = sample.get_upper_bound()
             raw = self.get_raw_objective_value(sample, self.target_mode)
-            bounds.append(bound)
+            upper_bounds.append(bound)
             graph_1_list.append(self._model_graph(graph_1))
             graph_2_list.append(self._model_graph(graph_2))
             targets.append(raw / bound if self.normalize_target else raw)
             raw_targets.append(raw)
-            avg_v.append(sample.get_mean_nodes())
-            num_nodes_1.append(record["num_nodes_1"])
-            num_nodes_2.append(record["num_nodes_2"])
 
-            mappings = record["gt_mappings"]
-            if not mappings:
-                continue
-            has_gt_mappings[batch_index] = True
+            has_gt_mappings[batch_index] = bool(mappings)
             for mapping in mappings:
                 for source_index, target_index in enumerate(mapping):
-                    if 0 <= source_index < record["num_nodes_1"] and 0 <= target_index < record["num_nodes_2"]:
+                    if source_index < num_nodes_1[batch_index] and 0 <= target_index < num_nodes_2[batch_index]:
                         matching_targets[batch_index, source_index, int(target_index)] = 1.0
 
         return GEDIOTBatch(
@@ -144,8 +105,7 @@ class GEDIOTDataAdapter(ModelDataAdapter[GEDIOTBatch]):
             graph_2=Batch.from_data_list(graph_2_list),
             targets=torch.tensor(targets, dtype=torch.float32),
             raw_targets=torch.tensor(raw_targets, dtype=torch.float32),
-            avg_v=torch.tensor(avg_v, dtype=torch.float32),
-            hb=torch.tensor(bounds, dtype=torch.float32),
+            upper_bounds=torch.tensor(upper_bounds, dtype=torch.float32),
             num_nodes_1=torch.tensor(num_nodes_1, dtype=torch.long),
             num_nodes_2=torch.tensor(num_nodes_2, dtype=torch.long),
             matching_targets=matching_targets,

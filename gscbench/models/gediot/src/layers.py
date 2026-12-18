@@ -66,63 +66,24 @@ class OTLayer(nn.Module):
         super(OTLayer, self).__init__()
         self.max_iter = max_iter
         self.epsilon = torch.nn.Parameter(torch.zeros(1))
-        self.sinkhorn = PSinkhorn()
 
     def forward(self, cost_matrix):
+        """Run log-space Sinkhorn for either a single pair or a batch of pairs."""
         kernel = -cost_matrix / (self.epsilon + 0.05)
-        match = self.sinkhorn(kernel, self.max_iter)
-        return match
+        n1, n2 = kernel.shape[-2:]
+        if n1 > n2:
+            raise ValueError("The smaller graph must come first.")
 
-
-class PSinkhorn(nn.Module):
-    def __init__(self):
-        super().__init__()
-
-    def forward(self, corr, max_iter, eps=1e-16):
-        del eps
-        if corr.dim() == 3:
-            batch_size, n1, n2 = corr.shape
-            assert n1 <= n2
-            dummy_flag = n1 < n2
-            dummy_mar = corr.new_ones(batch_size)
-            if dummy_flag:
-                corr = torch.cat((corr, corr.new_zeros((batch_size, 1, n2))), dim=1)
-                dummy_mar = dummy_mar + (n2 - n1 - 1)
-            n11, n22 = corr.shape[-2:]
-            log_prob1 = corr.new_zeros((batch_size, n11))
-            log_prob2 = corr.new_zeros((batch_size, n22))
-            log_prob1[:, -1] = log_prob1[:, -1] + torch.log(dummy_mar)
-            log_u = torch.zeros_like(log_prob1)
-            for _ in range(max_iter):
-                log_v = log_prob2 - torch.logsumexp(corr + log_u.unsqueeze(-1), -2)
-                log_u = log_prob1 - torch.logsumexp(corr + log_v.unsqueeze(-2), -1)
-            transport = torch.exp(log_u.unsqueeze(-1) + corr + log_v.unsqueeze(-2))
-            if dummy_flag:
-                transport = transport[:, :-1, :]
-            assert n1 == transport.shape[-2] and n2 == transport.shape[-1]
-            return transport
-        n1, n2 = corr.shape
-        assert n1 <= n2
-        dummy_mar = corr.new_ones(1, requires_grad=False)
-        dummy_flag = False
+        # One dummy row absorbs the mass of all unmatched columns.
         if n1 < n2:
-            dummy_shape = list(corr.shape)
-            dummy_shape[0] = 1
-            corr = torch.cat((corr, corr.new_zeros(dummy_shape)), dim=0)
-            dummy_mar = dummy_mar + (n2 - n1 - 1)
-            dummy_flag = True
-        n11, n22 = corr.shape
-        if dummy_flag:
-            assert n11 == (n1 + 1)
-        log_prob1 = corr.new_zeros(n11)
-        log_prob2 = corr.new_zeros(n22)
-        log_prob1[-1] = log_prob1[-1] + torch.log(dummy_mar)
-        log_u = torch.zeros_like(log_prob1)
-        for _ in range(max_iter):
-            log_v = log_prob2 - torch.logsumexp(corr + log_u.unsqueeze(-1), -2)
-            log_u = log_prob1 - torch.logsumexp(corr + log_v.unsqueeze(-2), -1)
-        transport = torch.exp(log_u.unsqueeze(-1) + corr + log_v.unsqueeze(-2))
-        if dummy_flag:
-            transport = transport[:-1, :]
-        assert n1 == transport.shape[0] and n2 == transport.shape[1]
-        return transport
+            kernel = F.pad(kernel, (0, 0, 0, 1))
+        log_rows = kernel.new_zeros(kernel.shape[:-1])
+        if n1 < n2:
+            log_rows[..., -1] = kernel.new_tensor(n2 - n1).log()
+
+        log_u = torch.zeros_like(log_rows)
+        for _ in range(self.max_iter):
+            log_v = -torch.logsumexp(kernel + log_u.unsqueeze(-1), dim=-2)
+            log_u = log_rows - torch.logsumexp(kernel + log_v.unsqueeze(-2), dim=-1)
+        transport = torch.exp(log_u.unsqueeze(-1) + kernel + log_v.unsqueeze(-2))
+        return transport[..., :n1, :]

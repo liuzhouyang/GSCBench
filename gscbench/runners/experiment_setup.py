@@ -9,6 +9,8 @@ import numpy as np
 import torch
 import yaml
 from gscbench.core.paths import get_project_relative_path, get_runtime_path
+from gscbench.models.registry import get_model_entry
+from gscbench.runners.bootstrap import bootstrap
 
 
 def set_global_seed(seed: int) -> None:
@@ -91,13 +93,11 @@ def load_model_config_data(
         saved = torch.load(get_runtime_path(checkpoint), map_location="cpu", weights_only=False)
         data = deepcopy(saved["model_config"])
         data.update(saved.get("adapter_config") or data.pop("adapter_config", {}))
-        if model_name.lower() == "gediot" and explicit_variant is not None:
-            # IOT and HOT share weights. The explicit variant selects the evaluator.
-            requested = explicit_variant.lower()
-            stored = str(data.get("variant", "iot")).lower()
-            if requested != stored and {requested, stored} != {"iot", "hot"}:
-                raise ValueError(f"Cannot load a {stored} checkpoint as {requested}.")
-            data["variant"] = requested
+        if explicit_variant is not None:
+            name = model_name.lower()
+            bootstrap(name)
+            model_cls = get_model_entry(name).model_cls
+            data = model_cls.prepare_checkpoint_config(data, explicit_variant=explicit_variant)
         return data
     patch_path: Optional[Path]
     if isinstance(config_path, dict):

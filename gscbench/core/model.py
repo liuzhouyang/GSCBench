@@ -17,6 +17,11 @@ class Model:
     def prepare_config(cls, config, *, datasets, runtime, checkpoint):
         return config
 
+    @classmethod
+    def prepare_checkpoint_config(cls, config, *, explicit_variant):
+        """Keep the saved configuration unless a model supports switching variants."""
+        return config
+
     def load_config(self, config: dict[str, Any], variant: Optional[str] = None) -> dict[str, Any]:
         config_path = Path(inspect.getfile(type(self))).with_name("config.yaml")
         with config_path.open("r", encoding="utf-8") as handle:

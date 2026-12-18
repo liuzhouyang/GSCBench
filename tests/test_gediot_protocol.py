@@ -5,10 +5,11 @@ from torch.nn import functional as F
 from torch_geometric.data import Data
 
 from gscbench.core.dataset import GraphPair
+from gscbench.core.losses import fixed_mapping_loss
 from gscbench.core.paths import project_root
 from gscbench.models.gediot import GEDIOTDataAdapter, GEDIOTModel
 from gscbench.models.gediot.src import GEDGW
-from gscbench.models.gediot.wrapper import fixed_mapping_loss
+from gscbench.models.gediot.src.layers import OTLayer
 from gscbench.runners.experiment_setup import load_model_config_data
 
 
@@ -32,13 +33,23 @@ def mse(prediction, target, loss_name):
     return F.mse_loss(prediction, target)
 
 
+@pytest.mark.parametrize("num_columns", [3, 4, 6])
+def test_sinkhorn_matches_individual_pairs(num_columns):
+    layer = OTLayer()
+    costs = torch.linspace(-0.5, 0.5, 6 * num_columns).view(2, 3, num_columns)
+    batched = layer(costs)
+    individual = torch.stack([layer(cost) for cost in costs])
+    torch.testing.assert_close(batched, individual)
+    torch.testing.assert_close(batched.sum(dim=-1), torch.ones(2, 3))
+
+
 def test_default_linear_targets_and_raw_evaluation():
     cfg = load_model_config_data(project_root(), "gediot", "tu_MUTAG")
     assert cfg["normalize_target"] is False and cfg["matching_loss"] == "fixed_mapping"
     model = GEDIOTModel(dict(cfg, input_dim=1))
     samples = pairs()
     batch = GEDIOTDataAdapter(1).collate(samples)
-    assert batch.hb.tolist() == [7., 7., 5.]
+    assert batch.upper_bounds.tolist() == [7., 7., 5.]
     assert batch.targets.tolist() == [2., 2., 0.]
     assert samples[0].graph_1.edge_index.shape[1] == 4
     assert torch.equal(batch.matching_targets[0], batch.matching_targets[1])
@@ -48,9 +59,12 @@ def test_default_linear_targets_and_raw_evaluation():
 
     model.module.eval()
     with torch.no_grad():
-        out = model.get_pairwise_outputs(batch)
+        scores = [
+            model.module(model.pack_pair(batch, i, batch.graph_1[i], batch.graph_2[i]))[0]
+            for i in range(len(samples))
+        ]
         ev = model.evaluation_step(batch)
-        expected = out["score"] * batch.hb
+        expected = torch.cat(scores) * batch.upper_bounds
         torch.testing.assert_close(ev["predictions"], expected, atol=2e-5, rtol=1e-5)
         torch.testing.assert_close(ev["raw_predictions"], expected, atol=2e-5, rtol=1e-5)
         assert torch.equal(ev["targets"], batch.raw_targets)
@@ -72,8 +86,8 @@ def test_prediction_scale_cannot_change_linear_training():
 
         out = model.training_step(batch, compute_loss=capture)
         score, train_target = captured[0]
-        torch.testing.assert_close(train_target, batch.raw_targets / batch.hb)
-        expected = score if norm else score * batch.hb
+        torch.testing.assert_close(train_target, batch.raw_targets / batch.upper_bounds)
+        expected = score if norm else score * batch.upper_bounds
         torch.testing.assert_close(out["predictions"], expected)
         torch.testing.assert_close(out["targets"], train_target if norm else batch.raw_targets)
         grad = torch.autograd.grad(out["loss"], tuple(model.module.parameters()))
@@ -106,8 +120,18 @@ def test_normalized_outputs_still_report_raw_ged():
     model.module.eval()
     with torch.no_grad():
         result = model.evaluation_step(batch)
-    torch.testing.assert_close(result["raw_predictions"], result["predictions"] * batch.hb)
-    torch.testing.assert_close(result["raw_targets"], result["targets"] * batch.hb)
+    torch.testing.assert_close(result["raw_predictions"], result["predictions"] * batch.upper_bounds)
+    torch.testing.assert_close(result["raw_targets"], result["targets"] * batch.upper_bounds)
+
+
+def test_empty_sampled_mask_keeps_full_loss():
+    torch.manual_seed(0)
+    target = torch.zeros(1, 1)
+    prediction = torch.ones_like(target)
+    torch.testing.assert_close(
+        fixed_mapping_loss(prediction, target),
+        F.binary_cross_entropy_with_logits(prediction, target),
+    )
 
 
 def test_no_matching_labels_and_mixed_sizes():
@@ -117,7 +141,7 @@ def test_no_matching_labels_and_mixed_sizes():
     model = GEDIOTModel(dict(input_dim=1))
     batch = GEDIOTDataAdapter(1).collate(samples)
     result = model.training_step(batch, compute_loss=mse)
-    expected = 8 * F.mse_loss(result["predictions"] / batch.hb, batch.raw_targets / batch.hb)
+    expected = 8 * F.mse_loss(result["predictions"] / batch.upper_bounds, batch.raw_targets / batch.upper_bounds)
     torch.testing.assert_close(result["loss"], expected)
 
 
@@ -140,21 +164,28 @@ def test_hot_combines_raw_distances_before_reporting(normalize):
         batch = batches[variant]
         model = models[variant]
         data = model.pack_pair(batch, 0, batch.graph_1[0], batch.graph_2[0])
-        solver = GEDGW(data, model.args)
+        solver = GEDGW(data)
         torch.testing.assert_close(solver.cost1.diag(), torch.zeros(4))
         torch.testing.assert_close(solver.cost2.diag(), torch.zeros(4))
         assert solver.cost1[0, 1] == solver.cost2[0, 1] == 4
         assert solver.cost1[3].count_nonzero() == 0
 
-    models["hot"].module.load_state_dict(models["iot"].module.state_dict())
+    # Make IOT win on the different-size pairs and GW on the identical pair.
     with torch.no_grad():
+        for parameter in models["iot"].module.parameters():
+            parameter.zero_()
+        models["iot"].module.scoring_layer.bias.fill_(-2.0)
+        models["hot"].module.load_state_dict(models["iot"].module.state_dict())
+        outputs = {v: model.get_outputs(batches[v]) for v, model in models.items()}
         results = {v: model.evaluation_step(batches[v]) for v, model in models.items()}
-        neural = models["hot"].get_pairwise_outputs(batches["hot"])
-        gw = models["hot"].get_gw_outputs(batches["hot"])
+        for variant, model in models.items():
+            torch.testing.assert_close(model.predict(batches[variant]), results[variant]["predictions"])
+
     raw_iot = results["iot"]["raw_predictions"]
     raw_gw = results["gw"]["raw_predictions"]
-    torch.testing.assert_close(neural["score"] * batches["hot"].hb, raw_iot, atol=2e-5, rtol=1e-5)
-    torch.testing.assert_close(gw["predicted_ged"], raw_gw)
+    assert (raw_gw < raw_iot).tolist() == [False, False, True]
+    torch.testing.assert_close(outputs["hot"]["mapping"][:2], outputs["iot"]["mapping"][:2])
+    torch.testing.assert_close(outputs["hot"]["mapping"][2], outputs["gw"]["mapping"][2])
     torch.testing.assert_close(results["hot"]["raw_predictions"], torch.minimum(raw_iot, raw_gw))
     for variant, result in results.items():
         scale = torch.tensor([7., 7., 5.]) if normalize else 1.
@@ -162,19 +193,20 @@ def test_hot_combines_raw_distances_before_reporting(normalize):
         torch.testing.assert_close(result["targets"], torch.tensor([2., 2., 0.]) / scale)
 
 
-def test_explicit_hot_uses_iot_weights_without_switching_back_to_iot(tmp_path):
-    model = GEDIOTModel(dict(input_dim=1))
-    path = tmp_path / "iot.pt"
-    torch.save({"model_config": model.config, "adapter_config": {"variant": "iot"},
+@pytest.mark.parametrize("stored, requested", [("iot", "hot"), ("hot", "iot")])
+def test_iot_and_hot_share_checkpoint_weights(tmp_path, stored, requested):
+    model = GEDIOTModel(dict(input_dim=1, variant=stored))
+    path = tmp_path / f"{stored}.pt"
+    torch.save({"model_config": model.config, "adapter_config": {"variant": stored},
                 "model_state_dict": model.module.state_dict()}, path)
 
     def load(variant):
         return load_model_config_data(project_root(), "gediot", "tu_MUTAG",
                                       checkpoint=str(path), explicit_variant=variant)
 
-    assert load(None)["variant"] == "iot"
-    hot = GEDIOTModel(load("hot"))
-    assert hot.variant == "hot"
-    hot.module.load_state_dict(torch.load(path, weights_only=False)["model_state_dict"])
+    assert load(None)["variant"] == stored
+    restored = GEDIOTModel(load(requested))
+    assert restored.variant == requested
+    restored.module.load_state_dict(torch.load(path, weights_only=False)["model_state_dict"])
     with pytest.raises(ValueError, match="checkpoint"):
         load("gw")

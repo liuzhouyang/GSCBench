@@ -3,7 +3,6 @@ from pathlib import Path
 import pytest
 
 from .harness import build_batch
-from .harness import build_gediot_variant_batch
 from .harness import cleanup_temp_path
 from .harness import run_evaluation_smoke
 from .harness import run_training_smoke
@@ -16,6 +15,7 @@ LEARNABLE_MODEL_CASES = [
     {"id": "egsc_kd", "name": "egsc", "variant": "kd", "pair_limit": 4},
     {"id": "gedgnn", "name": "gedgnn", "pair_limit": 4},
     {"id": "gediot", "name": "gediot", "pair_limit": 2},
+    {"id": "gedhot", "name": "gediot", "variant": "hot", "pair_limit": 2},
     {
         "id": "gelato",
         "name": "gelato",
@@ -139,7 +139,21 @@ LEARNABLE_MODEL_CASES = [
 ]
 
 
-EVALUATION_ONLY_CASES = [
+EVALUATION_CASES = [
+    {
+        "id": "gedgw",
+        "name": "gediot",
+        "variant": "gw",
+        "pair_limit": 2,
+        "overrides": {"normalize_target": True},
+    },
+    {
+        "id": "gedhot",
+        "name": "gediot",
+        "variant": "hot",
+        "pair_limit": 2,
+        "overrides": {"normalize_target": True},
+    },
     {
         "id": "gedranker",
         "name": "gedranker",
@@ -178,8 +192,8 @@ def test_learnable_model_training_smoke(case):
         cleanup_temp_path(cleanup_path)
 
 
-@pytest.mark.parametrize("case", EVALUATION_ONLY_CASES, ids=[case["id"] for case in EVALUATION_ONLY_CASES])
-def test_evaluation_only_model_smoke(case):
+@pytest.mark.parametrize("case", EVALUATION_CASES, ids=[case["id"] for case in EVALUATION_CASES])
+def test_model_evaluation_smoke(case):
     set_smoke_seed()
     cleanup_path = None
     try:
@@ -194,13 +208,6 @@ def test_evaluation_only_model_smoke(case):
         run_evaluation_smoke(model, batch)
     finally:
         cleanup_temp_path(cleanup_path)
-
-
-@pytest.mark.parametrize("variant", ["gw", "hot"])
-def test_gediot_variant_evaluation_smoke(variant):
-    set_smoke_seed()
-    model, batch = build_gediot_variant_batch(variant, pair_limit=2)
-    run_evaluation_smoke(model, batch)
 
 
 def test_tagsim_without_component_supervision_smoke():

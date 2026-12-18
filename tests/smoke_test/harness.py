@@ -21,8 +21,6 @@ from torch_geometric.data import Data
 from gscbench.core.dataset import GraphPair
 from gscbench.models.registry import build_model, get_model_entry
 from gscbench.models.egsc.src.model_kd import EGSC_teacher
-from gscbench.models.gediot import GEDGWModel, GEDHOTModel
-from gscbench.models.gediot import GEDIOTDataAdapter
 from gscbench.runners.bootstrap import bootstrap
 from gscbench.models.build import collect_init_kwargs
 
@@ -281,32 +279,6 @@ def build_batch(
     )[:pair_limit]
     batch = adapter.collate(samples)
     return model, batch, cleanup_path
-
-
-def build_gediot_variant_batch(
-    variant: str,
-    *,
-    pair_limit: int = 2,
-) -> tuple[Any, Any]:
-    config = {
-        "input_dim": 1,
-        "target_mode": "ged",
-        "normalize_target": True,
-    }
-    if str(variant).lower() == "gw":
-        model = GEDGWModel(config)
-    elif str(variant).lower() == "hot":
-        model = GEDHOTModel(config)
-    else:
-        raise ValueError("Unsupported GEDIOT variant '{}'.".format(variant))
-    adapter = GEDIOTDataAdapter(
-        variant=variant,
-        input_dim=1,
-        target_mode="ged",
-        normalize_target=True,
-    )
-    batch = adapter.collate(build_smoke_pairs(include_gt_mappings=True)[:pair_limit])
-    return model, batch
 
 
 def compute_test_loss(prediction: Any, targets: Any, loss_name: Optional[str] = None) -> torch.Tensor:

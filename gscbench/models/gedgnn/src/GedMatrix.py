@@ -28,22 +28,3 @@ class GedMatrixModule(torch.nn.Module):
         matrix = torch.einsum("bnd,kde,bme->bnmk", embedding_1, self.weight_matrix, embedding_2)
         matrix = self.mlp(matrix).squeeze(-1)
         return matrix
-
-
-def fixed_mapping_loss(mapping, gt_mapping):
-    mapping_loss = torch.nn.BCEWithLogitsLoss()
-    n1, n2 = gt_mapping.shape
-
-    epoch_percent = 0.5
-    if epoch_percent >= 1.0:
-        return mapping_loss(mapping, gt_mapping)
-
-    num_1 = gt_mapping.sum().item()
-    num_0 = n1 * n2 - num_1
-    if num_1 >= num_0 or num_0 <= 0:
-        return mapping_loss(mapping, gt_mapping)
-
-    p_base = num_1 / num_0
-    p = 1.0 - (p_base + epoch_percent * (1 - p_base))
-    mask = (torch.rand((n1, n2), device=gt_mapping.device) + gt_mapping) > p
-    return mapping_loss(mapping[mask], gt_mapping[mask])

@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 from ot.gromov import fused_gromov_wasserstein
-from torch_geometric.nn.conv import GCNConv, GINConv
+from torch_geometric.nn.conv import GINConv
 
 from gscbench.models.gediot.src.GedMatrix import CostMatrixModule
 from gscbench.models.gediot.src.layers import AttentionModule
@@ -27,33 +27,20 @@ class GEDIOT(torch.nn.Module):
         self.mlp = torch.nn.Sequential(*layers)
 
     def setup_layers(self):
-        self.args.gnn_operator = "gin"
-        if self.args.gnn_operator == "gcn":
-            self.convolution_1 = GCNConv(self.number_labels, self.args.filters_1)
-            self.convolution_2 = GCNConv(self.args.filters_1, self.args.filters_2)
-            self.convolution_3 = GCNConv(self.args.filters_2, self.args.filters_3)
-        elif self.args.gnn_operator == "gin":
-            nn1 = torch.nn.Sequential(
-                torch.nn.Linear(self.number_labels, self.args.filters_1),
+        def gin_mlp(input_dim, output_dim):
+            return torch.nn.Sequential(
+                torch.nn.Linear(input_dim, output_dim),
                 torch.nn.ReLU(),
-                torch.nn.Linear(self.args.filters_1, self.args.filters_1),
-                torch.nn.BatchNorm1d(self.args.filters_1, track_running_stats=False),
+                torch.nn.Linear(output_dim, output_dim),
+                torch.nn.BatchNorm1d(output_dim, track_running_stats=False),
             )
-            nn2 = torch.nn.Sequential(
-                torch.nn.Linear(self.args.filters_1, self.args.filters_2),
-                torch.nn.ReLU(),
-                torch.nn.Linear(self.args.filters_2, self.args.filters_2),
-                torch.nn.BatchNorm1d(self.args.filters_2, track_running_stats=False),
-            )
-            nn3 = torch.nn.Sequential(
-                torch.nn.Linear(self.args.filters_2, self.args.filters_3),
-                torch.nn.ReLU(),
-                torch.nn.Linear(self.args.filters_3, self.args.filters_3),
-                torch.nn.BatchNorm1d(self.args.filters_3, track_running_stats=False),
-            )
-            self.convolution_1 = GINConv(nn1, train_eps=True)
-            self.convolution_2 = GINConv(nn2, train_eps=True)
-            self.convolution_3 = GINConv(nn3, train_eps=True)
+
+        nn1 = gin_mlp(self.number_labels, self.args.filters_1)
+        nn2 = gin_mlp(self.args.filters_1, self.args.filters_2)
+        nn3 = gin_mlp(self.args.filters_2, self.args.filters_3)
+        self.convolution_1 = GINConv(nn1, train_eps=True)
+        self.convolution_2 = GINConv(nn2, train_eps=True)
+        self.convolution_3 = GINConv(nn3, train_eps=True)
         self.init_mlp_features()
         self.costMatrix = CostMatrixModule(self.args.filters_3)
         self.mapMatrix = OTLayer(self.args.sinkhorn_iters)
@@ -102,7 +89,7 @@ class GEDIOT(torch.nn.Module):
 
     @staticmethod
     def _decode_ged(score, data):
-        return score * data["hb"].view(-1)
+        return score * data["upper_bounds"].view(-1)
 
     def forward(self, data):
         edge_index_1 = data["edge_index_1"]
@@ -117,8 +104,8 @@ class GEDIOT(torch.nn.Module):
         soft_matrix = map_matrix * cost_matrix
         bias_value = self.unmatching_part(abstract_features_1, abstract_features_2)
         score = torch.sigmoid(soft_matrix.sum().view(1) + bias_value)
-        pre_ged = self._decode_ged(score, data)
-        return score, pre_ged, map_matrix
+        predicted_ged = self._decode_ged(score, data)
+        return score, predicted_ged, map_matrix
 
     def _batched_gin_mlp(self, layer, features, mask):
         """Apply one GIN MLP while preserving per-graph BatchNorm statistics."""
@@ -208,21 +195,19 @@ class GEDIOT(torch.nn.Module):
         hidden = torch.relu(self.fully_connected_third(hidden))
         bias_value = self.scoring_layer(hidden).view(-1)
         score = torch.sigmoid(map_matrix.mul(cost_matrix).sum(dim=(1, 2)) + bias_value)
-        pre_ged = self._decode_ged(score, data)
-        return score, pre_ged, map_matrix
+        predicted_ged = self._decode_ged(score, data)
+        return score, predicted_ged, map_matrix
 
 
-class GEDGW(object):
-    def __init__(self, data, args):
-        super(GEDGW, self).__init__()
-        self.n1 = int(data["n1"])
-        self.n2 = int(data["n2"])
+class GEDGW:
+    def __init__(self, data):
         self.features_1 = data["features_1"]
         self.features_2 = data["features_2"]
+        self.n1 = self.features_1.size(0)
+        self.n2 = self.features_2.size(0)
         self.edge_index_1 = data["edge_index_1"]
         self.edge_index_2 = data["edge_index_2"]
-        self.args = args
-        self.set_cost_test()
+        self._build_costs()
 
     def edge_index_to_dense(self, edge_index, num_nodes, dtype, device):
         adjacency = torch.zeros((num_nodes, num_nodes), dtype=dtype, device=device)
@@ -231,7 +216,7 @@ class GEDGW(object):
         adjacency.fill_diagonal_(0.0)
         return adjacency
 
-    def set_cost_test(self):
+    def _build_costs(self):
         self.nu = torch.ones(self.n2, device=self.features_1.device, dtype=self.features_1.dtype)
         self.mu = torch.ones(self.n2, device=self.features_1.device, dtype=self.features_1.dtype)
         feature1 = self.features_1.unsqueeze(1)
@@ -260,7 +245,7 @@ class GEDGW(object):
         self.cross_cost = (1 - self.cross_cost) * self.n2
 
     def process(self):
-        alpha_test = 1.0 / 3.0
+        alpha = 1.0 / 3.0
         reverse = 3.0 / 2.0
         transport, log = fused_gromov_wasserstein(
             self.cross_cost.detach().cpu().numpy(),
@@ -269,15 +254,15 @@ class GEDGW(object):
             self.mu.detach().cpu().numpy(),
             self.nu.detach().cpu().numpy(),
             "square_loss",
-            alpha=alpha_test,
+            alpha=alpha,
             armijo=True,
             verbose=False,
             log=True,
         )
-        pre_ged = self.features_1.new_tensor(reverse * float(log["fgw_dist"]))
+        predicted_ged = self.features_1.new_tensor(reverse * float(log["fgw_dist"]))
         transport = torch.tensor(
             transport[: self.n1, :],
             device=self.features_1.device,
             dtype=self.features_1.dtype,
         )
-        return transport, pre_ged
+        return transport, predicted_ged

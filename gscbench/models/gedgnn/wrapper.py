@@ -4,9 +4,9 @@ from typing import Any, Optional
 import torch
 import torch.nn.functional as F
 
+from gscbench.core.losses import fixed_mapping_loss
 from gscbench.core.model import Model
 from gscbench.core.objective import get_objective_settings
-from gscbench.models.gedgnn.src.GedMatrix import fixed_mapping_loss
 from gscbench.models.gedgnn.src.models import GedGNN
 
 
