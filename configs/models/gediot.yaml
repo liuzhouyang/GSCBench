@@ -1,3 +1,3 @@
 variant: iot
-# Public prediction scale only. The IOT training objective is defined in the model.
+# Public prediction scale only. IOT and HOT share linear supervision. GW is evaluation-only.
 normalize_target: false

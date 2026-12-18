@@ -91,6 +91,13 @@ def load_model_config_data(
         saved = torch.load(get_runtime_path(checkpoint), map_location="cpu", weights_only=False)
         data = deepcopy(saved["model_config"])
         data.update(saved.get("adapter_config") or data.pop("adapter_config", {}))
+        if model_name.lower() == "gediot" and explicit_variant is not None:
+            # IOT and HOT share weights. The explicit variant selects the evaluator.
+            requested = explicit_variant.lower()
+            stored = str(data.get("variant", "iot")).lower()
+            if requested != stored and {requested, stored} != {"iot", "hot"}:
+                raise ValueError(f"Cannot load a {stored} checkpoint as {requested}.")
+            data["variant"] = requested
         return data
     patch_path: Optional[Path]
     if isinstance(config_path, dict):

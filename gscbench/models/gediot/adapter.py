@@ -46,10 +46,10 @@ class GEDIOTDataAdapter(ModelDataAdapter[GEDIOTBatch]):
         self.input_dim = input_dim
         self.target_mode = str(target_mode).lower()
         self.normalize_target = bool(normalize_target)
-        self.linear = variant.lower() == "iot"
+        self.uses_gin = variant.lower() in {"iot", "hot"}
 
     def _model_graph(self, graph):
-        if not self.linear:
+        if not self.uses_gin:
             return graph
         # The dataset is shared across pairs. Only this GIN input gets self-loops.
         result = copy(graph)
@@ -119,17 +119,12 @@ class GEDIOTDataAdapter(ModelDataAdapter[GEDIOTBatch]):
             graph_1 = record["graph_1"]
             graph_2 = record["graph_2"]
             # Count original undirected edges, before adding GIN self-loops.
-            bound = sample.get_upper_bound() if self.linear else 1.0
+            bound = sample.get_upper_bound()
             raw = self.get_raw_objective_value(sample, self.target_mode)
             bounds.append(bound)
             graph_1_list.append(self._model_graph(graph_1))
             graph_2_list.append(self._model_graph(graph_2))
-            if self.linear:
-                targets.append(raw / bound if self.normalize_target else raw)
-            else:
-                targets.append(self.get_objective_value(
-                    sample, self.target_mode, normalize_target=self.normalize_target
-                ))
+            targets.append(raw / bound if self.normalize_target else raw)
             raw_targets.append(raw)
             avg_v.append(sample.get_mean_nodes())
             num_nodes_1.append(record["num_nodes_1"])

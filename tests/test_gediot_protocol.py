@@ -1,4 +1,5 @@
 """Regression tests for the distinction between GEDIOT supervision and reporting."""
+import pytest
 import torch
 from torch.nn import functional as F
 from torch_geometric.data import Data
@@ -6,6 +7,7 @@ from torch_geometric.data import Data
 from gscbench.core.dataset import GraphPair
 from gscbench.core.paths import project_root
 from gscbench.models.gediot import GEDIOTDataAdapter, GEDIOTModel
+from gscbench.models.gediot.src import GEDGW
 from gscbench.models.gediot.wrapper import fixed_mapping_loss
 from gscbench.runners.experiment_setup import load_model_config_data
 
@@ -57,11 +59,11 @@ def test_default_linear_targets_and_raw_evaluation():
 def test_prediction_scale_cannot_change_linear_training():
     samples = pairs()
     results = []
-    for norm in [False, True]:
+    for variant, norm in [("iot", False), ("iot", True), ("hot", False), ("hot", True)]:
         torch.manual_seed(13)
-        model = GEDIOTModel(dict(input_dim=1, normalize_target=norm))
+        model = GEDIOTModel(dict(input_dim=1, variant=variant, normalize_target=norm))
         model.module.train()
-        batch = GEDIOTDataAdapter(1, normalize_target=norm).collate(samples)
+        batch = GEDIOTDataAdapter(1, variant=variant, normalize_target=norm).collate(samples)
         captured = []
 
         def capture(prediction, target, loss_name):
@@ -77,8 +79,9 @@ def test_prediction_scale_cannot_change_linear_training():
         grad = torch.autograd.grad(out["loss"], tuple(model.module.parameters()))
         assert all(torch.isfinite(t).all() for t in grad)
         results.append((out["loss"], *grad))
-    for left, right in zip(*results):
-        assert torch.equal(left, right)
+    for result in results[1:]:
+        for left, right in zip(results[0], result):
+            assert torch.equal(left, right)
 
 
 def test_reference_mask_and_loss():
@@ -116,3 +119,62 @@ def test_no_matching_labels_and_mixed_sizes():
     result = model.training_step(batch, compute_loss=mse)
     expected = 8 * F.mse_loss(result["predictions"] / batch.hb, batch.raw_targets / batch.hb)
     torch.testing.assert_close(result["loss"], expected)
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_hot_combines_raw_distances_before_reporting(normalize):
+    samples = pairs()
+    models, batches = {}, {}
+    for variant in ("iot", "hot", "gw"):
+        cfg = load_model_config_data(project_root(), "gediot", "tu_MUTAG", explicit_variant=variant)
+        model = GEDIOTModel(dict(cfg, input_dim=1, normalize_target=normalize))
+        assert model.requires_training == (variant != "gw")
+        model.module.eval()
+        models[variant] = model
+        batches[variant] = GEDIOTDataAdapter(
+            1, variant=variant, normalize_target=normalize
+        ).collate(samples)
+
+    # Both the original graph and the GIN input must yield a loop-free GW cost.
+    for variant in ("gw", "hot"):
+        batch = batches[variant]
+        model = models[variant]
+        data = model.pack_pair(batch, 0, batch.graph_1[0], batch.graph_2[0])
+        solver = GEDGW(data, model.args)
+        torch.testing.assert_close(solver.cost1.diag(), torch.zeros(4))
+        torch.testing.assert_close(solver.cost2.diag(), torch.zeros(4))
+        assert solver.cost1[0, 1] == solver.cost2[0, 1] == 4
+        assert solver.cost1[3].count_nonzero() == 0
+
+    models["hot"].module.load_state_dict(models["iot"].module.state_dict())
+    with torch.no_grad():
+        results = {v: model.evaluation_step(batches[v]) for v, model in models.items()}
+        neural = models["hot"].get_pairwise_outputs(batches["hot"])
+        gw = models["hot"].get_gw_outputs(batches["hot"])
+    raw_iot = results["iot"]["raw_predictions"]
+    raw_gw = results["gw"]["raw_predictions"]
+    torch.testing.assert_close(neural["score"] * batches["hot"].hb, raw_iot, atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(gw["predicted_ged"], raw_gw)
+    torch.testing.assert_close(results["hot"]["raw_predictions"], torch.minimum(raw_iot, raw_gw))
+    for variant, result in results.items():
+        scale = torch.tensor([7., 7., 5.]) if normalize else 1.
+        torch.testing.assert_close(result["predictions"], result["raw_predictions"] / scale)
+        torch.testing.assert_close(result["targets"], torch.tensor([2., 2., 0.]) / scale)
+
+
+def test_explicit_hot_uses_iot_weights_without_switching_back_to_iot(tmp_path):
+    model = GEDIOTModel(dict(input_dim=1))
+    path = tmp_path / "iot.pt"
+    torch.save({"model_config": model.config, "adapter_config": {"variant": "iot"},
+                "model_state_dict": model.module.state_dict()}, path)
+
+    def load(variant):
+        return load_model_config_data(project_root(), "gediot", "tu_MUTAG",
+                                      checkpoint=str(path), explicit_variant=variant)
+
+    assert load(None)["variant"] == "iot"
+    hot = GEDIOTModel(load("hot"))
+    assert hot.variant == "hot"
+    hot.module.load_state_dict(torch.load(path, weights_only=False)["model_state_dict"])
+    with pytest.raises(ValueError, match="checkpoint"):
+        load("gw")

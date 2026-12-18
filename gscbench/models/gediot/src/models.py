@@ -100,10 +100,9 @@ class GEDIOT(torch.nn.Module):
         score = self.scoring_layer(scores).view(-1)
         return score
 
-    def _decode_ged(self, score, data):
-        if self.args.variant == "iot":
-            return score * data["hb"].view(-1)
-        return -torch.log(score.clamp_min(1.0e-12)) * data["avg_v"].view(-1)
+    @staticmethod
+    def _decode_ged(score, data):
+        return score * data["hb"].view(-1)
 
     def forward(self, data):
         edge_index_1 = data["edge_index_1"]
@@ -228,7 +227,9 @@ class GEDGW(object):
     def edge_index_to_dense(self, edge_index, num_nodes, dtype, device):
         adjacency = torch.zeros((num_nodes, num_nodes), dtype=dtype, device=device)
         adjacency[edge_index[0], edge_index[1]] = 1.0
-        return adjacency.clamp(max=1.0)
+        # HOT receives GIN self-loops, standalone GW receives the original graph.
+        adjacency.fill_diagonal_(0.0)
+        return adjacency
 
     def set_cost_test(self):
         self.nu = torch.ones(self.n2, device=self.features_1.device, dtype=self.features_1.dtype)
@@ -241,13 +242,13 @@ class GEDGW(object):
             self.n1,
             self.features_1.dtype,
             self.features_1.device,
-        ) - torch.eye(self.n1, device=self.features_1.device, dtype=self.features_1.dtype)
+        )
         self.cost2 = self.edge_index_to_dense(
             self.edge_index_2,
             self.n2,
             self.features_2.dtype,
             self.features_2.device,
-        ) - torch.eye(self.n2, device=self.features_2.device, dtype=self.features_2.dtype)
+        )
         if self.n1 < self.n2:
             delta = self.n2 - self.n1
             self.cost1 = F.pad(self.cost1, (0, delta, 0, delta), "constant", 0)

@@ -42,8 +42,8 @@ class GEDIOTModel(Model):
             self.config["target_mode"],
             self.config["normalize_target"],
         )
-        if self.variant == "iot" and self.config["matching_loss"] not in {"fixed_mapping", "none"}:
-            raise ValueError("GEDIOT requires fixed_mapping or none for matching_loss.")
+        if self.variant != "gw" and self.config["matching_loss"] not in {"fixed_mapping", "none"}:
+            raise ValueError("GEDIOT and GEDHOT require fixed_mapping or none for matching_loss.")
         self.args = SimpleNamespace(**self.config)
         if self.variant == "gw":
             self.module = self.build_gw_module()
@@ -189,7 +189,7 @@ class GEDIOTModel(Model):
             n1, n2 = transport.shape
             mapping_tensor[index, :n1, :n2] = transport
         if self.normalize_target:
-            score = self.get_similarity_from_raw_ged(raw_predictions, batch)
+            score = raw_predictions / batch.hb
         else:
             score = raw_predictions
         return {
@@ -207,8 +207,8 @@ class GEDIOTModel(Model):
         return outputs["predicted_ged"].view(-1)
 
     def training_step(self, batch: Any, *, compute_loss) -> dict[str, Any]:
-        if self.variant != "iot":
-            return super().training_step(batch, compute_loss=compute_loss)
+        if self.variant == "gw":
+            raise RuntimeError("GEDGW is evaluation-only.")
 
         # Keep the score supervision independent of the public prediction scale.
         # Interleave dropout and negative sampling in the reference pair order.
@@ -236,40 +236,6 @@ class GEDIOTModel(Model):
             "targets": batch.targets,
         }
 
-    def get_extra_training_losses(
-        self,
-        batch: Any,
-        outputs: Any,
-        *,
-        compute_loss,
-    ) -> tuple[list[torch.Tensor], dict[str, Any]]:
-        if self.variant == "gw":
-            return [], {}
-        loss_name = str(self.config["matching_loss"]).lower()
-        if self.config["matching_loss_weight"] <= 0 or loss_name == "none":
-            return [], {}
-        if loss_name != "bce":
-            return [], {}
-
-        losses = []
-        mapping = outputs["mapping"]
-        for batch_index in range(mapping.size(0)):
-            if not bool(batch.has_gt_mappings[batch_index].item()):
-                continue
-            n1 = int(batch.num_nodes_1[batch_index].item())
-            n2 = int(batch.num_nodes_2[batch_index].item())
-            prediction = mapping[batch_index, :n1, :n2]
-            targets = batch.matching_targets[batch_index, :n1, :n2]
-            losses.append(
-                F.binary_cross_entropy(
-                    prediction.clamp(1.0e-8, 1.0 - 1.0e-8),
-                    targets,
-                )
-            )
-        if not losses:
-            return [], {}
-        return [self.config["matching_loss_weight"] * torch.stack(losses).mean()], {}
-
     def evaluation_step(self, batch: Any) -> dict[str, Any]:
         if self.variant != "hot":
             return super().evaluation_step(batch)
@@ -278,10 +244,7 @@ class GEDIOTModel(Model):
         iot_raw = outputs["predicted_ged"].view(-1)
         gw_raw = self.get_gw_outputs(batch)["predicted_ged"]
         raw_predictions = torch.minimum(iot_raw, gw_raw)
-        if self.normalize_target:
-            predictions = self.get_similarity_from_raw_ged(raw_predictions, batch)
-        else:
-            predictions = raw_predictions
+        predictions = raw_predictions / batch.hb if self.normalize_target else raw_predictions
         raw_targets = getattr(batch, "raw_targets", getattr(batch, "raw_ged", batch.targets))
         return {
             "predictions": predictions,
