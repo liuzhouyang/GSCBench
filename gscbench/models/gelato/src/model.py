@@ -6,6 +6,7 @@ from torch_geometric.nn import GINEConv
 from torch_geometric.utils import unbatch
 from torch_scatter import scatter_max
 
+from gscbench.models.gelato.src.subproblem import prune_edges
 from gscbench.models.gelato.src.utils import ensemble_matching_cost
 
 
@@ -176,22 +177,9 @@ class LinkGNN(nn.Module):
             matching[b, :, :n_s] = matchingL[b]
         node_offsets = node_offsets.to(ddevice)
         for step in range(n_s_max - 1):
-            has_unmatched_neigh = scatter_max(
-                instance.unmatched[instance.edge_index[1]].to(torch.int64),
-                instance.edge_index[0],
-                dim=0,
-                dim_size=instance.x.shape[0],
-            )[0].to(torch.bool)
-            has_unmatched_neigh = has_unmatched_neigh | instance.unmatched.to(torch.bool)
-            s_idx, t_idx = instance.matching_index
-            self_and_match_have_unmatched_neigh = has_unmatched_neigh[s_idx] & has_unmatched_neigh[t_idx]
-            mask = has_unmatched_neigh
-            mask[s_idx] = self_and_match_have_unmatched_neigh
-            mask[t_idx] = self_and_match_have_unmatched_neigh
-            src, dst = instance.edge_index
-            keep = mask[src] & mask[dst]
-            instance.edge_index = instance.edge_index[:, keep]
-            instance.edge_attr = instance.edge_attr[keep]
+            instance.edge_index, instance.edge_attr = prune_edges(
+                instance.edge_index, instance.edge_attr, instance.unmatched, instance.matching_index,
+            )
             b_idx, k_idx, i_idx, j_idx = (
                 unmatched_s_tensor.unsqueeze(-1) & unmatched_t_tensor.unsqueeze(-2)
             ).nonzero(as_tuple=True)

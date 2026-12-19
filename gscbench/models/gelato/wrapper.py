@@ -60,39 +60,15 @@ class GelatoModel(Model):
 
     def training_step(self, batch: Any, *, compute_loss) -> dict[str, Any]:
         del compute_loss
-        if not bool(batch.has_gt_mappings.any().item()):
+        if batch.instances is None:
             raise ValueError("Gelato training requires gt_mappings supervision.")
 
         logits = self.module(batch.instances)
-        loss_terms = []
-        offset = 0
-        for sample_index, positive_mask in enumerate(batch.positive_masks):
-            length = int(positive_mask.numel())
-            if length == 0 or not bool(batch.has_gt_mappings[sample_index].item()):
-                offset += length
-                continue
-            sample_logits = logits[offset: offset + length]
-            targets = positive_mask.to(sample_logits.device)
-            positive_count = float(targets.sum().item())
-            negative_count = float(max(1, length) - positive_count)
-            pos_weight = None
-            if positive_count > 0:
-                pos_weight = torch.tensor(
-                    max(1.0, negative_count / positive_count),
-                    dtype=sample_logits.dtype,
-                    device=sample_logits.device,
-                )
-            loss_terms.append(
-                F.binary_cross_entropy_with_logits(
-                    sample_logits,
-                    targets,
-                    pos_weight=pos_weight,
-                )
-            )
-            offset += length
-        if not loss_terms:
-            raise ValueError("Gelato training batch does not contain valid supervised link targets.")
-        loss = self.config["link_loss_weight"] * torch.stack(loss_terms).mean()
+        labels = batch.instances.edge_label
+        num_pos = labels.sum()
+        pos_weight = (labels.numel() - num_pos) / num_pos
+        loss = F.binary_cross_entropy_with_logits(logits, labels, pos_weight=pos_weight)
+        loss = self.config["link_loss_weight"] * loss
         return {
             "loss": loss,
             "predictions": torch.zeros_like(batch.targets),
