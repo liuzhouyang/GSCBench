@@ -1,2 +1,0 @@
-"""gscbench benchmark framework."""
-
